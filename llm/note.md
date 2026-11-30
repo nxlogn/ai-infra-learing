@@ -472,3 +472,56 @@ $$C = \underbrace{2N}_{\text{前向}} + \underbrace{4N}_{\text{反向}} \ \text{
 - MoE 的推理优势同一公式：读进显存的是总参数，但每 token 只算 $2N_{\text{active}}$——不过 decode 时专家权重的读取并不随激活比例减少，带宽收益要看 batch 和专家命中率。
 
 **系数 6 = 前向 2（每参数一次乘加）+ 反向 4（对输入和权重各一个同尺寸 matmul），逐 token 数 FLOPs 数出来的；attention 长度项、重计算、MoE、词表投影是四大修正项；它既是 scaling law 和 MFU 的地基，也反衬出推理端"只有 2N、且被带宽卡死"的 decode 本质。**
+
+## Q：训练为什么用 Adam(W) 而不是 SGD？Muon 又改了什么？（6.1 节）
+
+### 1. 交叉熵损失
+
+每步预测 = 词表上的分类，标签 one-hot → $L = -\log \hat{p}(x_{\text{true}})$，惩罚"给正确答案的概率太低"。
+
+- **对 logits 的梯度极简**：$\partial L/\partial z = \hat{p} - y$（正确格减 1，其余保持概率），无 exp/log、数值稳定；不稳定在前面 softmax 那步，实现一律先减每行最大值。
+- **首步损失 ≈ $\ln n_{\text{vocab}}$**（随机初始化均匀分布）。明显偏低 → 标签泄漏/数据错位；偏高 → 初始化或 logits 缩放有问题。
+- **PPL = exp(L)**："每步等效在多少个候选词间犹豫"。指数放大：L 从 2.0→1.8，PPL 降 18%。PPL 依赖分词，跨模型比较用 **BPB** $= \frac{L}{\ln 2}\cdot\frac{\text{词元数}}{\text{字节数}}$。
+- **logits 是显存隐形大户**：$[B,T,V]$ 与 $d_{\text{model}}$ 无关。B=8, T=8k, V=128k → bf16 下 16.8 GB，超过多数中间激活。要按词元分块算词表投影+损失，或融合 kernel；先生成完整 logits 再分块算 loss 没用。
+
+### 2. SGD 输在哪：梯度噪声重尾
+
+不是"损失地形复杂"这种泛泛之谈，而是**噪声分布形状**：ImageNet+ResNet 的梯度噪声近高斯（尾指数 $\hat\alpha\approx1.99$），BERT 预训练明显重尾（$\hat\alpha\approx1.08$）。SGD 位移正比于梯度本身，罕见大梯度原样变成大更新。且嵌入/注意力投影/norm 增益量级差异巨大，单一全局 $\eta$ 顾此失彼。（噪声近高斯时 SGD 反而更好：ResNet 上 0.754 vs Adam 0.716。）
+
+### 3. Adam：逐参数自适应
+
+$$m_t=\beta_1 m_{t-1}+(1-\beta_1)g_t,\quad v_t=\beta_2 v_{t-1}+(1-\beta_2)g_t^2,\quad \theta_t=\theta_{t-1}-\eta\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}$$
+
+（$\hat m,\hat v$ 是零初始化的偏差修正：除以 $1-\beta^t$。）
+
+- 除以 $\sqrt{\hat v}$ 削弱对梯度绝对尺度的依赖 → 抗重尾；**全部历史梯度同比缩放，更新近似不变**。
+- **$\eta$ 是基准尺度不是上限**：$\hat m$ 与 $\hat v$ 历史权重不同，$|\hat m/\sqrt{\hat v}|$ 可 >1（长期平稳后梯度突变时约 1.03η）。
+- **$\beta_2$ 决定二阶矩有效窗口 $\approx 1/(1-\beta_2)$**：原始 Transformer 0.98（50 步），现代 LLM 普遍 0.95（20 步，GPT-3/DeepSeek-V3）——大规模训练梯度尺度随数据配比漂移，v 必须跟得上。
+- **$\epsilon$ 两个区间**：$\epsilon\ll\sqrt{\hat v}$ 时尺度无关；$\epsilon\gg\sqrt{\hat v}$ 时退化为学习率 $\eta/\epsilon$ 的动量 SGD。混合精度下 m/v/更新须留在 FP32。
+- **代价**：每参数多存 2 个状态。混合精度 AdamW 合计 **16 字节/参数**（2 参数+2 梯度+4 FP32 主权重+8 状态）→ Llama3-8B 模型状态 128 GB，单卡放不下，这就是 ZeRO/FSDP 分片的对象。
+
+### 4. AdamW：权重衰减从梯度里解耦
+
+L2 写进 loss = 梯度加 $\lambda\theta$，它会一起进 m、v，再被自己贡献的 $\sqrt{\hat v}$ 除掉——**梯度历史大的参数实际衰减反而弱**，违背正则化本意。AdamW 直接施加在参数上：
+
+$$\theta_t=\theta_{t-1}-\eta\frac{\hat m_t}{\sqrt{\hat v_t}+\epsilon}-\eta\lambda\theta_{t-1}$$
+
+- 衰减随 lr 调度同步变化；收缩时间尺度 $1/(\eta\lambda)$ ≈ 几万步 < 总训练步数，全程反复起作用。
+- **no-decay 组**：偏置、norm 增益/偏移、（多数实现）嵌入表。判据：参数是否是"作用在向量上的线性映射"，是才衰减。
+
+### 5. Muon：把更新矩阵正交化
+
+Adam 把每个参数当独立标量，忽略了权重是**矩阵**。Muon 只作用于隐藏层二维参数：动量 $M_t$ → Newton-Schulz 5 次迭代近似正交化 → 施加。等价于 SVD 后**保留 U、V，丢掉奇异值**。
+
+- NS 迭代 $X\leftarrow aX+b(XX^\top)X+c(XX^\top)^2X$ 只含 matmul，只作用在奇异值上：3 步就把 10 倍的奇异值差拉平 → **防止只沿少数主导方向学习**；奇异值收敛到 0.7~1.1 的带子而非 1。
+- **尺度校准**：更新理论 RMS = $\sqrt{1/\max(A,B)}$，不同形状步长不同；Moonlight 乘 $0.2\sqrt{\max(A,B)}$ 把所有矩阵拉到同一更新尺度——不用重调参就能换上 Muon。
+- **分工**：嵌入/输出头/一维参数仍走 AdamW（同 no-decay 判据），一次训练两个优化器同时跑。分布式下 NS 需要完整梯度矩阵，与 ZeRO 分片冲突，需先聚齐（通信量约 AdamW 的 1~1.25 倍）。
+- **为什么快**：曲率分析表明优势来自更低的归一化方向锐度（NDS）——更新**避开高曲率方向**，不是走得更远。
+- **采用**：Moonlight（约 52% FLOPs 达到 AdamW 同等性能）、Kimi K2（MuonClip）/K3（Per-Head Muon，逐头正交化）、DeepSeek-V4。收益在收敛速度与稳定性，单步吞吐与 AdamW 大致持平。
+
+### 联系推理方向
+
+- 优化器状态只存在于训练：推理显存 = 权重 + KV cache，没有那 16 字节/参数的账；但 logits 大户同样在——推理采样只需最后一个位置的 logits，引擎不会为整段物化 $[B,T,V]$。
+- 融合 cross-entropy（词表投影→logsumexp→取标签项一遍完成）与推理端 fused kernel 是同一思路：砍掉大中间张量的 HBM 往返。
+
+**一句话总结：交叉熵的梯度是干净的 $\hat p-y$；SGD 输给 Transformer 梯度噪声的重尾和参数块间的尺度差，Adam 用 $\hat m/\sqrt{\hat v}$ 做逐参数自适应（η 是基准不是上限），AdamW 再把权重衰减从梯度里解耦出来一视同仁；Muon 则更进一步——把二维权重的更新矩阵正交化，抹平奇异值、避开高曲率方向，用约一半 FLOPs 收敛，正在动摇 AdamW 的默认地位。**
